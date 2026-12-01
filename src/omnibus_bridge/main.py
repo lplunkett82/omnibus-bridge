@@ -62,6 +62,13 @@ _DIM_STREAM_GAP_S = 1.0
 # our own hand.
 PENDING_PUSH_TTL_S = 60.0
 
+# After every reconnect the Translator replays a burst of UNIT_ON/UNIT_OFF
+# CONTROLLER_COMMANDs ~4-6 s post-handshake that no one pressed, and the
+# relays physically follow them (decrypted pcap 2026-12-01: bridge sent only
+# poll replies before the burst, so it is Translator-originated). Inside this
+# window, on/off commands that contradict our state are reverted, not applied.
+RECONNECT_GRACE_S = 10.0
+
 
 @dataclass
 class _ButtonDimState:
@@ -101,8 +108,11 @@ class Bridge:
         mqtt: MqttClient | None = None,
         state_file: Path | None = None,
         allowed_peer: str | None = None,
+        reconnect_grace_s: float = RECONNECT_GRACE_S,
     ) -> None:
         self.state = UnitStateTable(unit_count)
+        self._reconnect_grace_s = reconnect_grace_s
+        self._grace_until = 0.0
         self._state_file = state_file
         if state_file is not None:
             n = self.state.load(state_file)
@@ -236,6 +246,7 @@ class Bridge:
                 client.peer,
                 event.session_id.hex().upper(),
             )
+            self._grace_until = time.monotonic() + self._reconnect_grace_s
             # Flush any pushes queued during the reconnect gap — the
             # Translator is ready to receive them immediately post-handshake
             # (matches Phase 3 live-test behavior that actuated lights).
@@ -346,6 +357,10 @@ class Bridge:
                 )
                 return
             unit = cmd.p2
+            if cmd.cmd in (0, 1) and time.monotonic() < self._grace_until:
+                if 1 <= unit <= self.state.count:
+                    await self._revert_replayed_command(client, unit, new_status)
+                return
             if 1 <= unit <= self.state.count:
                 # Physical event — update state without pushing back. The
                 # Translator is the source of truth for this change.
@@ -353,6 +368,27 @@ class Bridge:
             return
 
         log.debug("unhandled inner frame type 0x%02X data=%s", msg_type, data.hex())
+
+    async def _revert_replayed_command(
+        self, client: ConnectedClient, unit: int, new_status: int
+    ) -> None:
+        """Undo a post-reconnect replayed on/off by pushing our stored state back.
+
+        Compared as on/off so a replayed UNIT_ON doesn't clobber a dimmer level.
+        Wall-switch buttons are inputs, never pushed, so their replays are dropped.
+        """
+        stored = self.state.get(unit).status
+        if (stored != 0) == (new_status != 0):
+            return
+        dev = self._devices_by_unit.get(unit)
+        if dev is not None and dev.device_type == WALLSWITCH_BUTTON:
+            log.warning("reconnect grace: dropped replayed cmd for button unit=%d", unit)
+            return
+        log.warning(
+            "reconnect grace: reverting replayed unit=%d status=%d -> stored %d",
+            unit, new_status, stored,
+        )
+        await self._send_push(client, unit, stored)
 
     # ---- Outbound push ----------------------------------------------------
 

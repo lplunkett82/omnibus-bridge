@@ -32,8 +32,12 @@ from tests.test_transport import PRIVATE_KEY, ScriptedTranslator
 # ---------------------------------------------------------------------------
 
 
-async def _spin_up_bridge() -> Bridge:
-    bridge = Bridge(PRIVATE_KEY, host="127.0.0.1", port=0)
+async def _spin_up_bridge(reconnect_grace_s: float = 0.0, devices=None) -> Bridge:
+    # Grace defaults off so tests can send CONTROLLER_COMMAND right after handshake.
+    bridge = Bridge(
+        PRIVATE_KEY, host="127.0.0.1", port=0,
+        reconnect_grace_s=reconnect_grace_s, devices=devices,
+    )
     await bridge.start()
     return bridge
 
@@ -356,6 +360,94 @@ async def test_controller_command_updates_state_and_acks_with_echo_seq() -> None
         # State updated.
         assert bridge.state.get(9).status == 1
         # No further pushes — no 0x3B echo back.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(trans.recv_app(), timeout=0.2)
+        trans.close()
+    finally:
+        await bridge.stop()
+
+
+async def _send_cc(trans: ScriptedTranslator, cmd: int, unit: int, seq: int) -> None:
+    await trans.send_app(
+        encode_inner(InnerType.CONTROLLER_COMMAND, struct.pack(">BBH", cmd, 0, unit)),
+        seq=seq,
+    )
+    ack_seq, ack_plain = await asyncio.wait_for(trans.recv_app(), timeout=1.0)
+    assert decode_inner(_strip_padding(ack_plain))[0] == InnerType.ACK
+    assert ack_seq == seq
+
+
+@pytest.mark.asyncio
+async def test_replayed_unit_on_in_reconnect_grace_is_reverted() -> None:
+    """Replays the 2026-12-01 burst: UNIT_ON 13, UNIT_OFF 13, UNIT_ON 33 inside
+    the grace window. State must stay OFF and the bridge must push OFF back for
+    each contradicting ON, and nothing for the OFF that already matches."""
+    bridge = await _spin_up_bridge(reconnect_grace_s=10.0)
+    try:
+        trans = await _connect_scripted(bridge)
+        await _send_cc(trans, 1, 13, seq=3)
+        seq, plain = await asyncio.wait_for(trans.recv_app(), timeout=1.0)
+        _, data = decode_inner(_strip_padding(plain))
+        assert seq == 0 and (data[2] << 8) | data[3] == 13 and data[4] == 0
+
+        await _send_cc(trans, 0, 13, seq=4)  # matches stored OFF: no push
+        await _send_cc(trans, 1, 33, seq=5)
+        seq, plain = await asyncio.wait_for(trans.recv_app(), timeout=1.0)
+        _, data = decode_inner(_strip_padding(plain))
+        assert seq == 0 and (data[2] << 8) | data[3] == 33 and data[4] == 0
+
+        assert bridge.state.get(13).status == 0
+        assert bridge.state.get(33).status == 0
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(trans.recv_app(), timeout=0.2)
+        trans.close()
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_replayed_on_in_grace_keeps_dimmer_level() -> None:
+    """A replayed UNIT_ON for a dimmer already on at 40 % changes nothing."""
+    bridge = await _spin_up_bridge(reconnect_grace_s=10.0)
+    try:
+        bridge.state.set_status(33, 140)
+        trans = await _connect_scripted(bridge)
+        await _send_cc(trans, 1, 33, seq=3)
+        assert bridge.state.get(33).status == 140
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(trans.recv_app(), timeout=0.2)
+        trans.close()
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_replayed_button_event_in_grace_dropped_without_push() -> None:
+    from omnibus_bridge.scanner import WALLSWITCH_BUTTON, Device
+
+    button = Device(
+        unit_number=32, name="Kitchen door", device_type=WALLSWITCH_BUTTON, raw_frame=b""
+    )
+    bridge = await _spin_up_bridge(reconnect_grace_s=10.0, devices=[button])
+    try:
+        trans = await _connect_scripted(bridge)
+        await _send_cc(trans, 1, 32, seq=3)
+        assert bridge.state.get(32).status == 0
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(trans.recv_app(), timeout=0.2)
+        trans.close()
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_unit_on_after_grace_expires_applies_normally() -> None:
+    bridge = await _spin_up_bridge(reconnect_grace_s=0.1)
+    try:
+        trans = await _connect_scripted(bridge)
+        await asyncio.sleep(0.15)
+        await _send_cc(trans, 1, 13, seq=3)
+        assert bridge.state.get(13).status == 1
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(trans.recv_app(), timeout=0.2)
         trans.close()
