@@ -7,7 +7,7 @@ switch anything by accident:
 Command numbers come from jomnilink's CommandMessage table (20P00 not in repo).
 
 Usage:
-    python -m tools.omnipro_command --host 192.168.1.33 102 1 0
+    python -m tools.omnipro_command --host 192.0.2.11 102 1 0
 """
 from __future__ import annotations
 
