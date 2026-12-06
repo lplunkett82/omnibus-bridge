@@ -161,8 +161,6 @@ and bridge integration.
   names never deleted anything). Evidence kept in `/root/captures/keep/`.
   Decrypt with `tools/pcap_decrypt.py` + keys from `.env`; for the
   bridge port set `CONTROLLER_PORT = 4370` (it defaults to 4369).
-- pve access: `ssh pve` (user `lynden`, key auth, passwordless sudo),
-  then `sudo pct exec 103 -- ...`.
 
 ## Reference material
 
