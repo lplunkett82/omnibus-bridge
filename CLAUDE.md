@@ -121,7 +121,7 @@ and bridge integration.
   mirroring the Translator's switch port and running `tcpdump` on the
   capture host.
 
-## Current operational state (2026-07-05)
+## Current operational state (2026-12-06)
 
 - Bridge runs in **CT 103** on the Proxmox host: `192.168.1.36:4370`,
   Debian 12, Python 3.11 venv, systemd unit `omnibus-bridge.service`
@@ -136,21 +136,33 @@ and bridge integration.
   allowlist, pushes requeued on socket errors, 60 s TTL on queued
   pushes, MQTT-unreachable-at-boot no longer fatal, state-file load
   hardened.
-- **Active investigation:** post-reconnect phantom relay actuations.
-  Confirmed mechanism (silent TCP disconnect → reconnect → handshake →
-  `~4 s` later Translator pushes `cmd=1` burst → relay physically
-  energises). ~9 reconnects/day observed Apr-Jul; post-handshake
-  `cmd=1` bursts recur regularly. Root cause (bridge `0x3B` push vs
-  Translator-side) still unproven. See [docs/BUGS.md](docs/BUGS.md).
-  Note: Uptime Kuma (CT 108, `192.168.1.28`) TCP-probes the bridge
+- **Phantom relay actuations: root cause found 2026-12-02.** A
+  decrypted pcap proved the **Translator** originates the post-reconnect
+  `UNIT_ON` burst (~4-6 s after handshake); the bridge sends only poll
+  replies before it. Fix deployed 2026-12-05 (commit `7de9262`): for
+  10 s after each handshake, on/off commands that contradict stored
+  state are reverted with a `0x3B` push. Not yet seen reverting a real
+  burst; grep `bridge.log` for `reconnect grace`. See
+  [docs/BUGS.md](docs/BUGS.md).
+- **Do not open TCP connections to the Translator (`.30`) casually.** A
+  plain connect to port `43690` made it drop the bridge session 9 s
+  later and replay a burst that switched lights on (2026-12-02).
+- **OmniPro II** is still on the LAN at `192.168.1.33:4369` (fw 4.0.2)
+  and accepts the bridge's `OMNILINK_KEY1/2`. `tools/omnipro_command.py`
+  sends console beeper commands only (102/103).
+- Note: Uptime Kuma (CT 108, `192.168.1.28`) TCP-probes the bridge
   port every 60 s; harmless since the allowlist, but it shows up in
   logs as rejected connections.
 - **Rolling pcap rig**: systemd unit `omnibus-pcap.service` on pve,
   capturing on `veth103i0` (CT 103's veth on the host — the old USB
-  mirror NIC `enx00e04c69e3ff` is physically gone from pve). 1h ×
-  72-file ring at `/root/captures/omnibus_rolling_*.pcap`. Next
-  phantom-on will have full decryptable bytes
-  (`tools/pcap_decrypt.py` + keys from CT 103 `.env`).
+  mirror NIC `enx00e04c69e3ff` is physically gone from pve). Hourly
+  files at `/root/captures/omnibus_rolling_*.pcap`, pruned to 7 days by
+  `omnibus-pcap-prune.timer` (fixed 2026-12-06; `-W` with strftime
+  names never deleted anything). Evidence kept in `/root/captures/keep/`.
+  Decrypt with `tools/pcap_decrypt.py` + keys from `.env`; for the
+  bridge port set `CONTROLLER_PORT = 4370` (it defaults to 4369).
+- pve access: `ssh pve` (user `lynden`, key auth, passwordless sudo),
+  then `sudo pct exec 103 -- ...`.
 
 ## Reference material
 

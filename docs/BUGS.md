@@ -2,6 +2,24 @@
 
 ## 2026-04-27/28 — phantom relay activations after silent TCP reconnect
 
+> **Resolved 2026-12-02: Translator-originated (candidate 2/3 below, not 1).**
+> A reconnect at 2026-12-01 12:59 UTC was caught by the pcap rig and
+> decrypted. Between handshake (12:59:50) and the burst (12:59:56) the
+> bridge sent only `OBJECT_STATUS` poll replies, no `0x3B`. The
+> Translator then sent `UNIT_ON 13`, `UNIT_ON 15`, `UNIT_OFF 13`,
+> `UNIT_OFF 15`, `UNIT_ON 33` (Lounge Down, which physically came on).
+> Trigger that time: a TCP connect to the Translator's port 43690, 9 s
+> before it dropped the bridge session. The burst does not follow every
+> reconnect (none after the 2026-12-05 bridge restart).
+>
+> **Fix (commit `7de9262`, deployed 2026-12-05):** `RECONNECT_GRACE_S =
+> 10` in `main.py`. Inside the window, inbound `cmd=0/1` that contradicts
+> stored on/off state is not applied; the stored status is pushed back
+> as `0x3B` to revert the relay (expect a brief flicker). Button units
+> are dropped, matching commands ignored. Trade-off: a genuine wall
+> press in the 10 s after a reconnect is reverted. Capture kept at
+> pve `/root/captures/keep/phantom_on_20261202_0000aedt.pcap`.
+
 **Symptom:** relays switch on without any HA automation or wall-switch
 press. Originally observed on the pve install as morning hallway lights
 (units 13 "Hall Floor", 15 "Hall Pendant") between roughly 05:30 and
